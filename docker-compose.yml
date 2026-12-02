@@ -1,0 +1,16 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: social-app-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    # No auth locally on purpose (dev only). For production use MONGO_INITDB_*.
+    # environment:
+    #   MONGO_INITDB_ROOT_USERNAME: admin
+    #   MONGO_INITDB_ROOT_PASSWORD: change-me
+
+volumes:
+  mongo-data:
