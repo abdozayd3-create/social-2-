@@ -1,9 +1,10 @@
-const bcrypt = require('bcryptjs');
-const { OAuth2Client } = require('google-auth-library');
-const User = require('../models/User');
-const RefreshToken = require('../models/RefreshToken');
-const VerificationToken = require('../models/VerificationToken');
-const {
+import bcrypt from 'bcryptjs';
+import { OAuth2Client, type TokenPayload } from 'google-auth-library';
+import type { Request } from 'express';
+import { User, type IUserDocument, type PrivateUserJSON } from '../models/User';
+import { RefreshToken } from '../models/RefreshToken';
+import { VerificationToken, type IVerificationTokenDocument } from '../models/VerificationToken';
+import {
   generateAccessToken,
   generateRefreshToken,
   generateSecureToken,
@@ -11,18 +12,93 @@ const {
   hashToken,
   hashOTP,
   refreshExpiryDate,
-} = require('../utils/tokens');
-const { sendMail, verificationEmail, passwordResetEmail } = require('../utils/email');
+} from '../utils/tokens';
+import { sendMail, verificationEmail, passwordResetEmail } from '../utils/email';
+import type { AuthedHandler, PublicHandler } from '../types';
 
-const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:3000';
-const isTest = () => process.env.NODE_ENV === 'test';
+const CLIENT_URL = process.env.CLIENT_URL ?? 'http://localhost:3000';
+const isTest = (): boolean => process.env.NODE_ENV === 'test';
 
-function clientInfo(req) {
-  return { userAgent: req.headers['user-agent'] || '', ip: req.ip || '' };
+export interface TokenPair {
+  accessToken: string;
+  refreshToken: string;
+}
+
+export interface AuthUserData extends TokenPair {
+  user: PrivateUserJSON;
+}
+
+export interface RegisterData {
+  user: PrivateUserJSON;
+  message: string;
+  /** Test mode only: returned so automated tests can verify without a mailbox. */
+  verificationToken?: string;
+  verificationCode?: string;
+}
+
+export interface ForgotPasswordData {
+  message: string;
+  /** Test mode only. */
+  resetToken?: string;
+  resetOtp?: string;
+}
+
+export interface GoogleUrlData {
+  url: string;
+}
+
+interface RegisterBody {
+  name: string;
+  username: string;
+  email: string;
+  password: string;
+}
+
+interface VerifyEmailBody {
+  token?: string;
+  email?: string;
+  code?: string;
+}
+
+interface LoginBody {
+  email: string;
+  password: string;
+}
+
+interface RefreshBody {
+  refreshToken: string;
+}
+
+interface LogoutBody {
+  refreshToken?: string;
+}
+
+interface ForgotPasswordBody {
+  email: string;
+}
+
+interface ResetPasswordBody {
+  email?: string;
+  otp?: string;
+  token?: string;
+  newPassword: string;
+}
+
+interface GoogleLoginBody {
+  idToken: string;
+}
+
+interface GoogleCallbackBody {
+  code: string;
+}
+
+function clientInfo(req: Request): { userAgent: string; ip: string } {
+  const userAgent = req.headers['user-agent'];
+  return { userAgent: typeof userAgent === 'string' ? userAgent : '', ip: req.ip ?? '' };
 }
 
 /** Issue a fresh pair and persist the refresh token HASHED. */
-async function issueTokenPair(user, req) {
+async function issueTokenPair(user: IUserDocument, req: Request): Promise<TokenPair> {
   const accessToken = generateAccessToken(user._id);
   const { token, tokenHash } = generateRefreshToken();
   await RefreshToken.create({
@@ -34,19 +110,26 @@ async function issueTokenPair(user, req) {
   return { accessToken, refreshToken: token };
 }
 
-function publicUser(user) {
+function publicUser(user: IUserDocument): PrivateUserJSON {
   return user.toPrivateJSON();
 }
 
 // ── POST /api/auth/register ──────────────────────────────────────────────
-async function register(req, res, next) {
+export const register: PublicHandler<RegisterBody, Record<string, string>, RegisterData> = async (
+  req,
+  res,
+  next,
+) => {
   try {
     const { name, username, email, password } = req.body;
 
-    const existing = await User.findOne({ $or: [{ email: email.toLowerCase() }, { username: username.toLowerCase() }] });
+    const existing = await User.findOne({
+      $or: [{ email: email.toLowerCase() }, { username: username.toLowerCase() }],
+    });
     if (existing) {
       const field = existing.email === email.toLowerCase() ? 'email' : 'username';
-      return res.status(409).json({ success: false, message: `${field} already exists` });
+      res.status(409).json({ success: false, data: null, message: `${field} already exists` });
+      return;
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
@@ -73,155 +156,190 @@ async function register(req, res, next) {
     console.log(`[DEV] Verify ${user.email}: link=${link} code=${code}`);
     await sendMail({ to: user.email, ...verificationEmail({ name: user.name, link, code }) });
 
-    const data = { user: publicUser(user), message: 'Registration successful. Please verify your email.' };
+    const data: RegisterData = { user: publicUser(user), message: 'Registration successful. Please verify your email.' };
     // Test mode only: return the token/code so automated tests can verify
     // without a real mailbox. NEVER do this in production.
     if (isTest()) {
       data.verificationToken = token;
       data.verificationCode = code;
     }
-    return res.status(201).json({ success: true, data, message: data.message });
+    res.status(201).json({ success: true, data, message: data.message });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
+};
 
 // ── POST /api/auth/verify-email ─────────────────────────────────────────
 // Accepts { token }  OR  { email, code }.
-async function verifyEmail(req, res, next) {
+export const verifyEmail: PublicHandler<VerifyEmailBody, Record<string, string>, { user: PrivateUserJSON }> = async (
+  req,
+  res,
+  next,
+) => {
   try {
     const { token, email, code } = req.body;
-    let record = null;
+    let record: IVerificationTokenDocument | null = null;
 
     if (token) {
       record = await VerificationToken.findOne({ tokenHash: hashToken(token), type: 'email' });
     } else if (email && code) {
       const user = await User.findOne({ email: String(email).toLowerCase() });
-      if (!user) return res.status(400).json({ success: false, message: 'Invalid verification code' });
-      record = await VerificationToken.findOne({ user: user._id, type: 'email', codeHash: hashOTP(code) })
-        .sort({ createdAt: -1 });
+      if (!user) {
+        res.status(400).json({ success: false, data: null, message: 'Invalid verification code' });
+        return;
+      }
+      record = await VerificationToken.findOne({ user: user._id, type: 'email', codeHash: hashOTP(code) }).sort({
+        createdAt: -1,
+      });
     } else {
-      return res.status(400).json({ success: false, message: 'Provide either token or email + code' });
+      res.status(400).json({ success: false, data: null, message: 'Provide either token or email + code' });
+      return;
     }
 
     if (!record || !record.isUsable()) {
-      return res.status(400).json({ success: false, message: 'Invalid or expired verification token' });
+      res.status(400).json({ success: false, data: null, message: 'Invalid or expired verification token' });
+      return;
     }
     const user = await User.findById(record.user);
-    if (!user) return res.status(400).json({ success: false, message: 'Invalid verification token' });
+    if (!user) {
+      res.status(400).json({ success: false, data: null, message: 'Invalid verification token' });
+      return;
+    }
 
     user.isEmailVerified = true;
     await user.save();
     record.usedAt = new Date();
     await record.save();
 
-    return res.json({ success: true, data: { user: publicUser(user) }, message: 'Email verified successfully' });
+    res.json({ success: true, data: { user: publicUser(user) }, message: 'Email verified successfully' });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
+};
 
 // ── POST /api/auth/login ─────────────────────────────────────────────────
-async function login(req, res, next) {
+export const login: PublicHandler<LoginBody, Record<string, string>, AuthUserData> = async (req, res, next) => {
   try {
     const { email, password } = req.body;
     const user = await User.findOne({ email: String(email).toLowerCase() });
     if (!user || !user.passwordHash) {
-      return res.status(401).json({ success: false, message: 'Invalid email or password' });
+      res.status(401).json({ success: false, data: null, message: 'Invalid email or password' });
+      return;
     }
     const ok = await bcrypt.compare(password, user.passwordHash);
     if (!ok) {
-      return res.status(401).json({ success: false, message: 'Invalid email or password' });
+      res.status(401).json({ success: false, data: null, message: 'Invalid email or password' });
+      return;
     }
     if (!user.isEmailVerified) {
-      return res.status(403).json({
+      res.status(403).json({
         success: false,
+        data: null,
         message: 'Please verify your email before logging in. Check your inbox for the verification link.',
       });
+      return;
     }
     const pair = await issueTokenPair(user, req);
-    return res.json({
+    res.json({
       success: true,
       data: { user: publicUser(user), ...pair },
       message: 'Login successful',
     });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
+};
 
 // ── POST /api/auth/refresh ──────────────────────────────────────────────
 // Rotates the refresh token: the old one is revoked, a new pair is issued.
 // A reused / revoked token is rejected (rotation-reuse detection).
-async function refresh(req, res, next) {
+export const refresh: PublicHandler<RefreshBody, Record<string, string>, AuthUserData> = async (req, res, next) => {
   try {
     const { refreshToken } = req.body;
-    if (!refreshToken) return res.status(400).json({ success: false, message: 'refreshToken is required' });
+    if (!refreshToken) {
+      res.status(400).json({ success: false, data: null, message: 'refreshToken is required' });
+      return;
+    }
 
     const record = await RefreshToken.findOne({ tokenHash: hashToken(refreshToken) });
     if (!record || !record.isActive()) {
-      return res.status(401).json({ success: false, message: 'Invalid or expired refresh token' });
+      res.status(401).json({ success: false, data: null, message: 'Invalid or expired refresh token' });
+      return;
     }
     const user = await User.findById(record.user);
-    if (!user) return res.status(401).json({ success: false, message: 'Invalid refresh token' });
+    if (!user) {
+      res.status(401).json({ success: false, data: null, message: 'Invalid refresh token' });
+      return;
+    }
 
     // Rotate: revoke the old token first, then issue a new pair.
     record.revokedAt = new Date();
     await record.save();
     const pair = await issueTokenPair(user, req);
 
-    return res.json({
+    res.json({
       success: true,
       data: { user: publicUser(user), ...pair },
       message: 'Tokens refreshed',
     });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
+};
 
 // ── POST /api/auth/logout ───────────────────────────────────────────────
-async function logout(req, res, next) {
+export const logout: PublicHandler<LogoutBody, Record<string, string>, null> = async (req, res, next) => {
   try {
     const { refreshToken } = req.body;
     if (refreshToken) {
       await RefreshToken.updateOne(
         { tokenHash: hashToken(refreshToken) },
-        { $set: { revokedAt: new Date() } }
+        { $set: { revokedAt: new Date() } },
       );
     }
-    return res.json({ success: true, data: null, message: 'Logged out successfully' });
+    res.json({ success: true, data: null, message: 'Logged out successfully' });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
+};
 
 // ── POST /api/auth/logout-all ───────────────────────────────────────────
-async function logoutAll(req, res, next) {
+export const logoutAll: AuthedHandler<Record<string, unknown>, Record<string, string>, null> = async (
+  req,
+  res,
+  next,
+) => {
   try {
     await RefreshToken.updateMany(
       { user: req.user._id, revokedAt: null },
-      { $set: { revokedAt: new Date() } }
+      { $set: { revokedAt: new Date() } },
     );
-    return res.json({ success: true, data: null, message: 'Logged out from all devices' });
+    res.json({ success: true, data: null, message: 'Logged out from all devices' });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
+};
 
-// ── POST /api/auth/forgot-password ──────────────────────────────────────
+// ── POST /api/auth/forgot-password ─────────────────────────────────────
 // Always returns the same generic message — no user enumeration.
-async function forgotPassword(req, res, next) {
+export const forgotPassword: PublicHandler<ForgotPasswordBody, Record<string, string>, ForgotPasswordData> = async (
+  req,
+  res,
+  next,
+) => {
   try {
     const { email } = req.body;
     const generic = 'If an account exists with this email, a password reset code was sent.';
     const user = await User.findOne({ email: String(email).toLowerCase() });
-    if (!user) return res.json({ success: true, data: null, message: generic });
+    if (!user) {
+      res.json({ success: true, data: null, message: generic });
+      return;
+    }
 
     // Invalidate older unused reset tokens for this user.
     await VerificationToken.updateMany(
       { user: user._id, type: 'password-reset', usedAt: null },
-      { $set: { usedAt: new Date() } }
+      { $set: { usedAt: new Date() } },
     );
 
     const { token, tokenHash } = generateSecureToken();
@@ -237,40 +355,57 @@ async function forgotPassword(req, res, next) {
     console.log(`[DEV] Reset ${user.email}: otp=${otp} link=${link}`);
     await sendMail({ to: user.email, ...passwordResetEmail({ name: user.name, otp, link }) });
 
-    const data = { message: generic };
+    const data: ForgotPasswordData = { message: generic };
     if (isTest()) {
       data.resetToken = token;
       data.resetOtp = otp;
     }
-    return res.json({ success: true, data, message: generic });
+    res.json({ success: true, data, message: generic });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
+};
 
 // ── POST /api/auth/reset-password ────────────────────────────────────────
 // Accepts { email, otp, newPassword }  OR  { token, newPassword }.
-async function resetPassword(req, res, next) {
+export const resetPassword: PublicHandler<ResetPasswordBody, Record<string, string>, null> = async (
+  req,
+  res,
+  next,
+) => {
   try {
     const { email, otp, token, newPassword } = req.body;
-    let record = null;
+    let record: IVerificationTokenDocument | null = null;
 
     if (token) {
       record = await VerificationToken.findOne({ tokenHash: hashToken(token), type: 'password-reset' });
     } else if (email && otp) {
       const user = await User.findOne({ email: String(email).toLowerCase() });
-      if (!user) return res.status(400).json({ success: false, message: 'Invalid or expired reset code' });
-      record = await VerificationToken.findOne({ user: user._id, type: 'password-reset', codeHash: hashOTP(otp) })
-        .sort({ createdAt: -1 });
+      if (!user) {
+        res.status(400).json({ success: false, data: null, message: 'Invalid or expired reset code' });
+        return;
+      }
+      record = await VerificationToken.findOne({
+        user: user._id,
+        type: 'password-reset',
+        codeHash: hashOTP(otp),
+      }).sort({ createdAt: -1 });
     } else {
-      return res.status(400).json({ success: false, message: 'Provide either token or email + otp, with newPassword' });
+      res
+        .status(400)
+        .json({ success: false, data: null, message: 'Provide either token or email + otp, with newPassword' });
+      return;
     }
 
     if (!record || !record.isUsable()) {
-      return res.status(400).json({ success: false, message: 'Invalid or expired reset code' });
+      res.status(400).json({ success: false, data: null, message: 'Invalid or expired reset code' });
+      return;
     }
     const user = await User.findById(record.user);
-    if (!user) return res.status(400).json({ success: false, message: 'Invalid or expired reset code' });
+    if (!user) {
+      res.status(400).json({ success: false, data: null, message: 'Invalid or expired reset code' });
+      return;
+    }
 
     user.passwordHash = await bcrypt.hash(newPassword, 12);
     await user.save();
@@ -280,17 +415,17 @@ async function resetPassword(req, res, next) {
     // Security: a password change logs the user out everywhere.
     await RefreshToken.updateMany(
       { user: user._id, revokedAt: null },
-      { $set: { revokedAt: new Date() } }
+      { $set: { revokedAt: new Date() } },
     );
 
-    return res.json({ success: true, data: null, message: 'Password reset successfully. Please log in again.' });
+    res.json({ success: true, data: null, message: 'Password reset successfully. Please log in again.' });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
+};
 
 // ── Google OAuth 2.0 ────────────────────────────────────────────────────
-function googleClient() {
+function googleClient(): OAuth2Client | null {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
   const redirectUri = process.env.GOOGLE_REDIRECT_URI;
@@ -298,8 +433,9 @@ function googleClient() {
   return new OAuth2Client(clientId, clientSecret, redirectUri);
 }
 
-async function findOrCreateGoogleUser(payload) {
+async function findOrCreateGoogleUser(payload: TokenPayload): Promise<IUserDocument> {
   const { sub, email, name, picture } = payload;
+  if (!sub || !email) throw new Error('Invalid Google profile payload');
   let user = await User.findOne({ googleId: sub });
   if (user) return user;
   user = await User.findOne({ email: String(email).toLowerCase() });
@@ -318,11 +454,11 @@ async function findOrCreateGoogleUser(payload) {
   let n = 1;
   while (await User.findOne({ username })) username = `${base}${n++}`;
   return User.create({
-    name: name || base,
+    name: name ?? base,
     username,
     email: String(email).toLowerCase(),
     passwordHash: '',
-    avatarUrl: picture || '',
+    avatarUrl: picture ?? '',
     provider: 'google',
     googleId: sub,
     isEmailVerified: true,
@@ -330,94 +466,105 @@ async function findOrCreateGoogleUser(payload) {
 }
 
 // POST /api/auth/google { idToken }
-async function googleLogin(req, res, next) {
+export const googleLogin: PublicHandler<GoogleLoginBody, Record<string, string>, AuthUserData> = async (
+  req,
+  res,
+  next,
+) => {
   try {
     const { idToken } = req.body;
     const client = googleClient();
     if (!client) {
-      return res.status(501).json({
+      res.status(501).json({
         success: false,
+        data: null,
         message: 'Google sign-in is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env.',
       });
+      return;
     }
     const ticket = await client.verifyIdToken({ idToken, audience: process.env.GOOGLE_CLIENT_ID });
     const payload = ticket.getPayload();
     if (!payload || !payload.email) {
-      return res.status(401).json({ success: false, message: 'Invalid Google ID token' });
+      res.status(401).json({ success: false, data: null, message: 'Invalid Google ID token' });
+      return;
     }
     const user = await findOrCreateGoogleUser(payload);
     const pair = await issueTokenPair(user, req);
-    return res.json({
+    res.json({
       success: true,
       data: { user: publicUser(user), ...pair },
       message: 'Google sign-in successful',
     });
   } catch (err) {
-    if (err && err.message && err.message.includes('Token used too late')) {
-      return res.status(401).json({ success: false, message: 'Google ID token expired' });
+    if (err instanceof Error && err.message.includes('Token used too late')) {
+      res.status(401).json({ success: false, data: null, message: 'Google ID token expired' });
+      return;
     }
-    return res.status(401).json({ success: false, message: 'Invalid Google ID token' });
+    res.status(401).json({ success: false, data: null, message: 'Invalid Google ID token' });
   }
-}
+};
 
 // GET /api/auth/google/url
-function googleUrl(req, res) {
+export const googleUrl: PublicHandler<Record<string, unknown>, Record<string, string>, GoogleUrlData> = (
+  _req,
+  res,
+) => {
   const client = googleClient();
   if (!client) {
-    return res.status(501).json({
+    res.status(501).json({
       success: false,
-      message: 'Google sign-in is not configured. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI in .env.',
+      data: null,
+      message:
+        'Google sign-in is not configured. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI in .env.',
     });
+    return;
   }
   const url = client.generateAuthUrl({
     access_type: 'offline',
     scope: ['openid', 'email', 'profile'],
   });
-  return res.json({ success: true, data: { url }, message: 'Google authorization URL' });
-}
+  res.json({ success: true, data: { url }, message: 'Google authorization URL' });
+};
 
 // POST /api/auth/google/callback { code }
-async function googleCallback(req, res, next) {
+export const googleCallback: PublicHandler<GoogleCallbackBody, Record<string, string>, AuthUserData> = async (
+  req,
+  res,
+  next,
+) => {
   try {
     const { code } = req.body;
     const client = googleClient();
     if (!client) {
-      return res.status(501).json({
+      res.status(501).json({
         success: false,
+        data: null,
         message: 'Google sign-in is not configured. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI in .env.',
       });
+      return;
     }
     const { tokens } = await client.getToken(code);
     if (!tokens.id_token) {
-      return res.status(401).json({ success: false, message: 'Google did not return an ID token' });
+      res.status(401).json({ success: false, data: null, message: 'Google did not return an ID token' });
+      return;
     }
-    const ticket = await client.verifyIdToken({ idToken: tokens.id_token, audience: process.env.GOOGLE_CLIENT_ID });
+    const ticket = await client.verifyIdToken({
+      idToken: tokens.id_token,
+      audience: process.env.GOOGLE_CLIENT_ID,
+    });
     const payload = ticket.getPayload();
     if (!payload || !payload.email) {
-      return res.status(401).json({ success: false, message: 'Invalid Google ID token' });
+      res.status(401).json({ success: false, data: null, message: 'Invalid Google ID token' });
+      return;
     }
     const user = await findOrCreateGoogleUser(payload);
     const pair = await issueTokenPair(user, req);
-    return res.json({
+    res.json({
       success: true,
       data: { user: publicUser(user), ...pair },
       message: 'Google sign-in successful',
     });
   } catch (err) {
-    return next(err);
+    next(err);
   }
-}
-
-module.exports = {
-  register,
-  verifyEmail,
-  login,
-  refresh,
-  logout,
-  logoutAll,
-  forgotPassword,
-  resetPassword,
-  googleLogin,
-  googleUrl,
-  googleCallback,
 };

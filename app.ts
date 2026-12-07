@@ -1,16 +1,15 @@
-const express = require('express');
-const helmet = require('helmet');
-const cors = require('cors');
-const morgan = require('morgan');
-const rateLimit = require('express-rate-limit');
+import express, { type Express } from 'express';
+import helmet from 'helmet';
+import cors from 'cors';
+import morgan from 'morgan';
+import rateLimit from 'express-rate-limit';
+import authRoutes from './routes/auth';
+import userRoutes from './routes/users';
+import postRoutes from './routes/posts';
+import commentRoutes from './routes/comments';
+import { errorHandler, notFound } from './middleware/errorHandler';
 
-const authRoutes = require('./routes/auth');
-const userRoutes = require('./routes/users');
-const postRoutes = require('./routes/posts');
-const commentRoutes = require('./routes/comments');
-const { errorHandler, notFound } = require('./middleware/errorHandler');
-
-const app = express();
+const app: Express = express();
 
 app.use(helmet());
 app.use(cors());
@@ -39,4 +38,4 @@ app.use('/api/comments', commentRoutes);
 app.use(notFound);
 app.use(errorHandler);
 
-module.exports = app;
+export default app;

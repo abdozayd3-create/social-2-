@@ -1,13 +1,13 @@
-const nodemailer = require('nodemailer');
+import nodemailer, { type Transporter } from 'nodemailer';
 
-let transporter = null;
+let transporter: Transporter | null = null;
 
-function getTransporter() {
+function getTransporter(): Transporter | null {
   if (transporter) return transporter;
   if (!process.env.SMTP_HOST) return null;
   transporter = nodemailer.createTransport({
     host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT || 587),
+    port: Number(process.env.SMTP_PORT ?? 587),
     secure: Number(process.env.SMTP_PORT) === 465,
     auth: process.env.SMTP_USER
       ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
@@ -16,12 +16,23 @@ function getTransporter() {
   return transporter;
 }
 
+export interface MailInput {
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+}
+
+export interface MailResult {
+  sent: boolean;
+  dev: boolean;
+}
+
 /**
  * Send an email. In dev / no-SMTP mode nothing is sent — the content is
  * logged to the console so the assignment can be tested without a mail server.
- * Returns { sent: boolean, dev: boolean }.
  */
-async function sendMail({ to, subject, text, html }) {
+export async function sendMail({ to, subject, text, html }: MailInput): Promise<MailResult> {
   const tx = getTransporter();
   if (!tx) {
     console.log('\n[DEV EMAIL] ──────────────────────────────────');
@@ -32,16 +43,25 @@ async function sendMail({ to, subject, text, html }) {
     return { sent: false, dev: true };
   }
   await tx.sendMail({
-    from: process.env.SMTP_FROM || 'Social App <no-reply@social-app.local>',
+    from: process.env.SMTP_FROM ?? 'Social App <no-reply@social-app.local>',
     to,
     subject,
     text,
-    html: html || text,
+    html: html ?? text,
   });
   return { sent: true, dev: false };
 }
 
-function verificationEmail({ name, link, code }) {
+export interface VerificationEmailInput {
+  name: string;
+  link: string;
+  code: string;
+}
+
+export function verificationEmail({ name, link, code }: VerificationEmailInput): {
+  subject: string;
+  text: string;
+} {
   return {
     subject: 'Verify your email — Social App',
     text:
@@ -53,7 +73,16 @@ function verificationEmail({ name, link, code }) {
   };
 }
 
-function passwordResetEmail({ name, otp, link }) {
+export interface PasswordResetEmailInput {
+  name: string;
+  otp: string;
+  link: string;
+}
+
+export function passwordResetEmail({ name, otp, link }: PasswordResetEmailInput): {
+  subject: string;
+  text: string;
+} {
   return {
     subject: 'Reset your password — Social App',
     text:
@@ -64,5 +93,3 @@ function passwordResetEmail({ name, otp, link }) {
       `If you did not ask for this, ignore this email — your password will not change.`,
   };
 }
-
-module.exports = { sendMail, verificationEmail, passwordResetEmail };

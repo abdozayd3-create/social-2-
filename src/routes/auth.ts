@@ -1,10 +1,11 @@
-const express = require('express');
-const { body } = require('express-validator');
-const { validate } = require('../middleware/validate');
-const { protect } = require('../middleware/auth');
-const c = require('../controllers/authController');
+import { Router, type Router as ExpressRouter } from 'express';
+import { body } from 'express-validator';
+import { validate } from '../middleware/validate';
+import { protect } from '../middleware/auth';
+import { asHandler } from '../types';
+import * as c from '../controllers/authController';
 
-const router = express.Router();
+const router: ExpressRouter = Router();
 
 const passwordRule = body('password')
   .isString()
@@ -24,7 +25,7 @@ router.post(
     passwordRule,
   ],
   validate,
-  c.register
+  c.register,
 );
 
 router.post(
@@ -35,7 +36,7 @@ router.post(
     body('code').optional().isString().isLength({ min: 6, max: 6 }),
   ],
   validate,
-  c.verifyEmail
+  c.verifyEmail,
 );
 
 router.post(
@@ -45,20 +46,20 @@ router.post(
     body('password').notEmpty().withMessage('password is required'),
   ],
   validate,
-  c.login
+  c.login,
 );
 
 router.post('/refresh', [body('refreshToken').notEmpty().withMessage('refreshToken is required')], validate, c.refresh);
 
 router.post('/logout', [body('refreshToken').optional().isString()], validate, c.logout);
 
-router.post('/logout-all', protect, c.logoutAll);
+router.post('/logout-all', protect, asHandler(c.logoutAll));
 
 router.post(
   '/forgot-password',
   [body('email').trim().isEmail().withMessage('Valid email is required').normalizeEmail()],
   validate,
-  c.forgotPassword
+  c.forgotPassword,
 );
 
 router.post(
@@ -70,7 +71,7 @@ router.post(
     newPasswordRule,
   ],
   validate,
-  c.resetPassword
+  c.resetPassword,
 );
 
 // Google OAuth 2.0
@@ -78,4 +79,4 @@ router.post('/google', [body('idToken').notEmpty().withMessage('idToken is requi
 router.get('/google/url', c.googleUrl);
 router.post('/google/callback', [body('code').notEmpty().withMessage('code is required')], validate, c.googleCallback);
 
-module.exports = router;
+export default router;
